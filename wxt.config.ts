@@ -13,6 +13,8 @@ export default defineConfig({
     permissions: [
       'system.memory',
       'storage',
+      'tabs',
+      'alarms',
     ],
   },
 });
