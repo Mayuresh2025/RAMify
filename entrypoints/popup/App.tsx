@@ -14,6 +14,20 @@ import {
   type ScoredTab,
 } from '../../services/tabScoring';
 
+import {
+  getHeapMemorySample,
+  formatBytes,
+  type HeapSample,
+} from '../../services/memoryProfiler.service';
+
+import {
+  addHeapSample,
+  analyzeHeapTrend,
+} from '../../services/heapHistory.service';
+
+import HeapHistoryChart from './HeapHistoryChart';
+import { analyzeMemoryLeak } from '../../services/memoryLeakDetector.service';
+
 interface MemoryInfo {
   capacity: number;
   availableCapacity: number;
@@ -74,6 +88,10 @@ function App() {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
 
+  const [heapSample, setHeapSample] = useState<HeapSample | null>(null);
+  const [heapHistory, setHeapHistory] = useState<HeapSample[]>([]);
+  const [heapSupported, setHeapSupported] = useState<boolean | null>(null);
+
   const [tabs, setTabs] = useState<ScoredTab[]>([]);
   const [tabsLoading, setTabsLoading] = useState(true);
   const [tabsError, setTabsError] = useState('');
@@ -108,7 +126,6 @@ function App() {
           setMode(result.optimizationMode);
         }
 
-        // Safely read values from Chrome Storage.
         const saved = result as unknown as Record<string, unknown>;
 
         function readNumber(
@@ -299,6 +316,37 @@ function App() {
     };
   }, []);
 
+  // JavaScript heap profiler and rolling history.
+  useEffect(() => {
+    let mounted = true;
+
+    function collectHeapSample() {
+      const sample = getHeapMemorySample();
+
+      if (!mounted) return;
+
+      if (sample) {
+        setHeapSample(sample);
+        setHeapHistory((previous) =>
+          addHeapSample(previous, sample)
+        );
+        setHeapSupported(true);
+      } else {
+        setHeapSample(null);
+        setHeapSupported(false);
+      }
+    }
+
+    collectHeapSample();
+
+    const interval = setInterval(collectHeapSample, 3000);
+
+    return () => {
+      mounted = false;
+      clearInterval(interval);
+    };
+  }, []);
+
   // Fetch browser tabs.
   async function fetchTabs() {
     try {
@@ -374,6 +422,32 @@ function App() {
   ).length;
 
   const eligibleCount = tabs.filter(isTabEligible).length;
+
+  const heapTrend = analyzeHeapTrend(heapHistory);
+  const leakAnalysis = analyzeMemoryLeak(heapHistory);
+
+  const leakStatusPresentation = {
+    'insufficient-data': {
+      label: 'Collecting data',
+      color: '#8493a8',
+      background: '#1b2638',
+    },
+    normal: {
+      label: 'Normal',
+      color: '#36d6bb',
+      background: '#153b3d',
+    },
+    watch: {
+      label: 'Watch',
+      color: '#fbbf24',
+      background: '#3b3017',
+    },
+    'possible-leak': {
+      label: 'Possible leak',
+      color: '#fb7185',
+      background: '#3b1f2a',
+    },
+  }[leakAnalysis.status];
 
   return (
     <main className="dashboard">
@@ -484,6 +558,303 @@ function App() {
         </>
       )}
 
+      {/* JAVASCRIPT HEAP PROFILER */}
+
+      <section
+        style={{
+          marginTop: 28,
+          paddingTop: 22,
+          borderTop: '1px solid #253044',
+        }}
+      >
+        <p className="eyebrow">JAVASCRIPT INTELLIGENCE</p>
+
+        <h2 style={{ fontSize: 21, margin: '8px 0' }}>
+          JavaScript Heap Monitor
+        </h2>
+
+        <p className="subtitle">
+          Live JavaScript memory profiling for RAMify
+        </p>
+
+        {heapSupported === null ? (
+          <div className="message">
+            Checking JavaScript memory API...
+          </div>
+        ) : !heapSupported ? (
+          <div
+            className="message"
+            style={{
+              marginTop: 16,
+              padding: 14,
+              background: '#111c2e',
+              border: '1px solid #253044',
+              borderRadius: 12,
+            }}
+          >
+            <strong>Heap monitoring unavailable</strong>
+            <p
+              style={{
+                fontSize: 11,
+                color: '#8493a8',
+                lineHeight: 1.6,
+                marginTop: 8,
+              }}
+            >
+              This Chromium environment does not expose the
+              performance.memory API to this extension popup.
+              Other RAMify features remain available.
+            </p>
+          </div>
+        ) : heapSample ? (
+          <>
+            <div
+              style={{
+                marginTop: 16,
+                padding: 16,
+                background: '#111c2e',
+                border: '1px solid #253044',
+                borderRadius: 12,
+              }}
+            >
+              <div className="card-heading">
+                <span>HEAP UTILIZATION</span>
+                <span className="live-label">● Monitoring</span>
+              </div>
+
+              <div
+                style={{
+                  textAlign: 'center',
+                  padding: '20px 0',
+                }}
+              >
+                <strong
+                  style={{
+                    fontSize: 34,
+                    color: '#36d6bb',
+                  }}
+                >
+                  {heapSample.utilizationPercent.toFixed(1)}%
+                </strong>
+
+                <p
+                  style={{
+                    fontSize: 10,
+                    color: '#8493a8',
+                    marginTop: 5,
+                  }}
+                >
+                  OF REPORTED HEAP LIMIT
+                </p>
+              </div>
+
+              <div
+                style={{
+                  width: '100%',
+                  height: 9,
+                  background: '#253044',
+                  borderRadius: 10,
+                  overflow: 'hidden',
+                }}
+              >
+                <div
+                  style={{
+                    width: `${Math.min(heapSample.utilizationPercent, 100)}%`,
+                    height: '100%',
+                    background: '#36d6bb',
+                    borderRadius: 10,
+                    transition: 'width 0.3s ease',
+                  }}
+                />
+              </div>
+            </div>
+
+            <div className="stats-grid" style={{ marginTop: 12 }}>
+              <div className="stat-card">
+                <span className="metric-label">Used JS Heap</span>
+                <strong>
+                  {formatBytes(heapSample.usedJSHeapSize)}
+                </strong>
+                <span className="stat-description">
+                  Current heap usage
+                </span>
+              </div>
+
+              <div className="stat-card">
+                <span className="metric-label">Allocated Heap</span>
+                <strong>
+                  {formatBytes(heapSample.totalJSHeapSize)}
+                </strong>
+                <span className="stat-description">
+                  Current allocated heap
+                </span>
+              </div>
+            </div>
+
+            <div className="stat-card" style={{ marginTop: 12 }}>
+              <span className="metric-label">JavaScript Heap Limit</span>
+              <strong>
+                {formatBytes(heapSample.jsHeapSizeLimit)}
+              </strong>
+              <span className="stat-description">
+                Reported V8 heap limit
+              </span>
+            </div>
+
+            {/* HEAP HISTORY CHART */}
+
+            <HeapHistoryChart
+              history={heapHistory}
+              trend={heapTrend}
+            />
+
+            {/* MEMORY LEAK HEURISTIC */}
+
+            <section
+              style={{
+                marginTop: 16,
+                padding: 16,
+                background: '#111c2e',
+                border: '1px solid #253044',
+                borderRadius: 12,
+              }}
+            >
+              <p className="eyebrow">LEAK DETECTION</p>
+
+              <div
+                style={{
+                  display: 'flex',
+                  justifyContent: 'space-between',
+                  alignItems: 'center',
+                  gap: 10,
+                  marginTop: 8,
+                }}
+              >
+                <h3 style={{ color: '#f1f5f9', fontSize: 16, margin: 0 }}>
+                  Memory Leak Analysis
+                </h3>
+
+                <span
+                  style={{
+                    flexShrink: 0,
+                    padding: '6px 9px',
+                    borderRadius: 7,
+                    color: leakStatusPresentation.color,
+                    background: leakStatusPresentation.background,
+                    fontSize: 10,
+                    fontWeight: 700,
+                  }}
+                >
+                  {leakStatusPresentation.label}
+                </span>
+              </div>
+
+              <p
+                style={{
+                  color: '#cbd5e1',
+                  fontSize: 11,
+                  lineHeight: 1.6,
+                  marginTop: 12,
+                }}
+              >
+                {leakAnalysis.message}
+              </p>
+
+              <div className="stats-grid" style={{ marginTop: 12 }}>
+                <div className="stat-card">
+                  <span className="metric-label">Heap Growth</span>
+                  <strong>
+                    {formatBytes(Math.abs(leakAnalysis.growthBytes))}
+                  </strong>
+                  <span className="stat-description">
+                    {leakAnalysis.growthBytes > 0
+                      ? 'Increase between comparison windows'
+                      : leakAnalysis.growthBytes < 0
+                        ? 'Decrease between comparison windows'
+                        : 'No measurable change yet'}
+                  </span>
+                </div>
+
+                <div className="stat-card">
+                  <span className="metric-label">Growth Rate</span>
+                  <strong>
+                    {leakAnalysis.growthPercent.toFixed(1)}%
+                  </strong>
+                  <span className="stat-description">
+                    First five vs. latest five samples
+                  </span>
+                </div>
+              </div>
+
+              <div
+                style={{
+                  marginTop: 12,
+                  padding: 10,
+                  background: '#0b1220',
+                  borderRadius: 8,
+                  color: '#8493a8',
+                  fontSize: 10,
+                  lineHeight: 1.6,
+                }}
+              >
+                Increasing samples: {(leakAnalysis.positiveGrowthRatio * 100).toFixed(0)}%
+                <br />
+                Analysis window: latest 20 samples
+              </div>
+
+              <p
+                style={{
+                  color: '#8493a8',
+                  fontSize: 10,
+                  lineHeight: 1.6,
+                  marginTop: 10,
+                }}
+              >
+                This is a heuristic warning, not proof of a memory leak.
+                Normal allocations and garbage collection can affect the result.
+                The analysis covers RAMify's popup heap only.
+              </p>
+            </section>
+
+            <p
+              style={{
+                fontSize: 10,
+                color: '#8493a8',
+                marginTop: 12,
+                lineHeight: 1.6,
+              }}
+            >
+              Last sample: {new Date(heapSample.timestamp).toLocaleTimeString()}
+              <br />
+              Updates automatically every 3 seconds.
+            </p>
+          </>
+        ) : null}
+
+        <div
+          style={{
+            marginTop: 14,
+            padding: 12,
+            background: '#111c2e',
+            borderRadius: 9,
+            border: '1px solid #253044',
+          }}
+        >
+          <p
+            style={{
+              fontSize: 10,
+              color: '#8493a8',
+              lineHeight: 1.6,
+            }}
+          >
+            Note: These measurements represent the JavaScript heap
+            exposed to RAMify's popup. They do not represent total
+            browser RAM or the memory usage of individual websites.
+            Heap growth alone does not prove a memory leak.
+          </p>
+        </div>
+      </section>
+
       {/* TAB MANAGER */}
 
       <section
@@ -506,21 +877,25 @@ function App() {
 
         {/* OPTIMIZATION MODE */}
 
-        <div style={{
-          marginTop: 18,
-          padding: 14,
-          background: '#111c2e',
-          border: '1px solid #253044',
-          borderRadius: 12,
-        }}>
+        <div
+          style={{
+            marginTop: 18,
+            padding: 14,
+            background: '#111c2e',
+            border: '1px solid #253044',
+            borderRadius: 12,
+          }}
+        >
           <span className="metric-label">OPTIMIZATION MODE</span>
 
-          <div style={{
-            display: 'grid',
-            gridTemplateColumns: '1fr 1fr',
-            gap: 10,
-            marginTop: 12,
-          }}>
+          <div
+            style={{
+              display: 'grid',
+              gridTemplateColumns: '1fr 1fr',
+              gap: 10,
+              marginTop: 12,
+            }}
+          >
             <button
               onClick={() => changeMode('manual')}
               style={{
@@ -558,12 +933,14 @@ function App() {
             </button>
           </div>
 
-          <p style={{
-            fontSize: 10,
-            color: '#8493a8',
-            marginTop: 12,
-            lineHeight: 1.6,
-          }}>
+          <p
+            style={{
+              fontSize: 10,
+              color: '#8493a8',
+              marginTop: 12,
+              lineHeight: 1.6,
+            }}
+          >
             {mode === 'manual'
               ? 'Manual mode: You decide which eligible tabs to discard.'
               : 'Automatic mode: RAMify checks system memory and may discard eligible inactive tabs according to your saved settings.'}
@@ -572,41 +949,48 @@ function App() {
 
         {/* OPTIMIZATION SETTINGS */}
 
-        <div style={{
-          marginTop: 18,
-          padding: 16,
-          background: '#111c2e',
-          border: '1px solid #253044',
-          borderRadius: 12,
-        }}>
+        <div
+          style={{
+            marginTop: 18,
+            padding: 16,
+            background: '#111c2e',
+            border: '1px solid #253044',
+            borderRadius: 12,
+          }}
+        >
           <p className="eyebrow">CONFIGURATION</p>
 
-          <h3 style={{
-            fontSize: 16,
-            margin: '8px 0',
-            color: '#f1f5f9',
-          }}>
+          <h3
+            style={{
+              fontSize: 16,
+              margin: '8px 0',
+              color: '#f1f5f9',
+            }}
+          >
             Optimization Settings
           </h3>
 
-          <p style={{
-            fontSize: 10,
-            color: '#8493a8',
-            lineHeight: 1.6,
-            marginBottom: 18,
-          }}>
+          <p
+            style={{
+              fontSize: 10,
+              color: '#8493a8',
+              lineHeight: 1.6,
+              marginBottom: 18,
+            }}
+          >
             Customize when and how RAMify manages inactive tabs.
           </p>
 
           {settingsLoading ? (
             <p className="message">Loading settings...</p>
           ) : (
-            <div style={{
-              display: 'flex',
-              flexDirection: 'column',
-              gap: 17,
-            }}>
-
+            <div
+              style={{
+                display: 'flex',
+                flexDirection: 'column',
+                gap: 17,
+              }}
+            >
               <div>
                 <label htmlFor="memoryTrigger" className="metric-label">
                   RAM Trigger (%)
@@ -749,15 +1133,17 @@ function App() {
               </button>
 
               {settingsMessage && (
-                <p style={{
-                  fontSize: 11,
-                  lineHeight: 1.5,
-                  color:
-                    settingsMessage.includes('successfully') ||
-                    settingsMessage.includes('restored')
-                      ? '#36d6bb'
-                      : '#fbbf24',
-                }}>
+                <p
+                  style={{
+                    fontSize: 11,
+                    lineHeight: 1.5,
+                    color:
+                      settingsMessage.includes('successfully') ||
+                      settingsMessage.includes('restored')
+                        ? '#36d6bb'
+                        : '#fbbf24',
+                  }}
+                >
                   {settingsMessage}
                 </p>
               )}
@@ -767,13 +1153,16 @@ function App() {
 
         {/* TAB SUMMARY */}
 
-        <div className="tab-summary" style={{
-          display: 'grid',
-          gridTemplateColumns: '1fr 1fr',
-          gap: 12,
-          marginTop: 16,
-          marginBottom: 16,
-        }}>
+        <div
+          className="tab-summary"
+          style={{
+            display: 'grid',
+            gridTemplateColumns: '1fr 1fr',
+            gap: 12,
+            marginTop: 16,
+            marginBottom: 16,
+          }}
+        >
           <div className="stat-card">
             <strong>{tabs.length}</strong>
             <span className="metric-label">Open tabs</span>
@@ -790,12 +1179,15 @@ function App() {
         </p>
 
         {actionMessage && (
-          <div className="message" style={{
-            margin: '12px 0',
-            padding: 10,
-            background: '#153b3d',
-            borderRadius: 8,
-          }}>
+          <div
+            className="message"
+            style={{
+              margin: '12px 0',
+              padding: 10,
+              background: '#153b3d',
+              borderRadius: 8,
+            }}
+          >
             {actionMessage}
           </div>
         )}
@@ -807,11 +1199,14 @@ function App() {
         ) : tabs.length === 0 ? (
           <p className="message">No browser tabs found.</p>
         ) : (
-          <div className="tab-list" style={{
-            display: 'flex',
-            flexDirection: 'column',
-            gap: 10,
-          }}>
+          <div
+            className="tab-list"
+            style={{
+              display: 'flex',
+              flexDirection: 'column',
+              gap: 10,
+            }}
+          >
             {tabs.map((tab) => {
               const recommended =
                 tab.recommendation === 'consider-discarding';
@@ -833,17 +1228,21 @@ function App() {
                     borderRadius: 12,
                   }}
                 >
-                  <div style={{
-                    minWidth: 0,
-                    display: 'flex',
-                    flexDirection: 'column',
-                    gap: 7,
-                  }}>
-                    <div style={{
+                  <div
+                    style={{
+                      minWidth: 0,
                       display: 'flex',
-                      alignItems: 'center',
-                      gap: 8,
-                    }}>
+                      flexDirection: 'column',
+                      gap: 7,
+                    }}
+                  >
+                    <div
+                      style={{
+                        display: 'flex',
+                        alignItems: 'center',
+                        gap: 8,
+                      }}
+                    >
                       {tab.favIconUrl && (
                         <img
                           src={tab.favIconUrl}
@@ -856,33 +1255,41 @@ function App() {
                         />
                       )}
 
-                      <strong style={{
-                        fontSize: 12,
-                        overflowWrap: 'anywhere',
-                      }}>
+                      <strong
+                        style={{
+                          fontSize: 12,
+                          overflowWrap: 'anywhere',
+                        }}
+                      >
                         {tab.title}
                       </strong>
                     </div>
 
-                    <span style={{
-                      fontSize: 10,
-                      color: '#8493a8',
-                      overflowWrap: 'anywhere',
-                    }}>
+                    <span
+                      style={{
+                        fontSize: 10,
+                        color: '#8493a8',
+                        overflowWrap: 'anywhere',
+                      }}
+                    >
                       {getDomain(tab.url)}
                     </span>
 
-                    <span style={{
-                      fontSize: 10,
-                      color: '#8493a8',
-                    }}>
+                    <span
+                      style={{
+                        fontSize: 10,
+                        color: '#8493a8',
+                      }}
+                    >
                       Inactive: {tab.inactivityMinutes} min
                     </span>
 
-                    <span style={{
-                      fontSize: 10,
-                      color: tab.discarded ? '#fbbf24' : '#8493a8',
-                    }}>
+                    <span
+                      style={{
+                        fontSize: 10,
+                        color: tab.discarded ? '#fbbf24' : '#8493a8',
+                      }}
+                    >
                       {tab.discarded
                         ? 'Discarded'
                         : tab.active
@@ -895,27 +1302,33 @@ function App() {
                     </span>
                   </div>
 
-                  <div style={{
-                    display: 'flex',
-                    flexDirection: 'column',
-                    alignItems: 'flex-end',
-                    gap: 8,
-                    flexShrink: 0,
-                  }}>
-                    <strong style={{
-                      fontSize: 13,
-                      color: '#36d6bb',
-                    }}>
+                  <div
+                    style={{
+                      display: 'flex',
+                      flexDirection: 'column',
+                      alignItems: 'flex-end',
+                      gap: 8,
+                      flexShrink: 0,
+                    }}
+                  >
+                    <strong
+                      style={{
+                        fontSize: 13,
+                        color: '#36d6bb',
+                      }}
+                    >
                       {tab.score}/100
                     </strong>
 
-                    <span style={{
-                      fontSize: 9,
-                      padding: '5px 7px',
-                      borderRadius: 6,
-                      color: recommended ? '#fbbf24' : '#36d6bb',
-                      background: recommended ? '#3b3017' : '#153b3d',
-                    }}>
+                    <span
+                      style={{
+                        fontSize: 9,
+                        padding: '5px 7px',
+                        borderRadius: 6,
+                        color: recommended ? '#fbbf24' : '#36d6bb',
+                        background: recommended ? '#3b3017' : '#153b3d',
+                      }}
+                    >
                       {recommended ? 'Candidate' : 'Keep'}
                     </span>
 
@@ -963,7 +1376,6 @@ function App() {
         >
           {tabsLoading ? 'Refreshing...' : 'Refresh Tabs'}
         </button>
-
       </section>
     </main>
   );
