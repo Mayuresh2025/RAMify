@@ -1,30 +1,21 @@
 
+import { getAllTabs } from '../services/tabs.service';
+import { selectOptimizationCandidates } from '../services/optimization.service';
+
+import {
+  normalizeOptimizationSettings,
+  type OptimizationSettings,
+} from '../services/optimizationSettings.service';
+
+import {
+  evaluateOptimizationDecision,
+} from '../services/optimizationDecision.service';
+
 const OPTIMIZATION_ALARM = 'ramify-memory-check';
-
-const DEFAULT_SETTINGS = {
-  optimizationMode: 'manual' as 'manual' | 'automatic',
-  memoryTrigger: 85,
-  memoryTarget: 70,
-  minimumInactivity: 30,
-  cooldownMinutes: 5,
-  maxTabsPerCycle: 1,
-};
-
-interface OptimizationSettings {
-  optimizationMode?: 'manual' | 'automatic';
-  memoryTrigger?: number;
-  memoryTarget?: number;
-  minimumInactivity?: number;
-  cooldownMinutes?: number;
-  maxTabsPerCycle?: number;
-  lastOptimizationAt?: number;
-}
 
 let optimizationRunning = false;
 
-async function getSettings(): Promise<
-  typeof DEFAULT_SETTINGS & OptimizationSettings
-> {
+async function getSettings(): Promise<OptimizationSettings> {
   const stored = await chrome.storage.local.get([
     'optimizationMode',
     'memoryTrigger',
@@ -35,10 +26,9 @@ async function getSettings(): Promise<
     'lastOptimizationAt',
   ]);
 
-  return {
-    ...DEFAULT_SETTINGS,
-    ...stored,
-  };
+  return normalizeOptimizationSettings(
+    stored as Record<string, unknown>
+  );
 }
 
 function startMemoryMonitoring() {
@@ -68,97 +58,125 @@ async function runAutomaticOptimization() {
   optimizationRunning = true;
 
   try {
-    const settings = await getSettings();
-
-    if (settings.optimizationMode !== 'automatic') {
-      return;
-    }
-
-    const now = Date.now();
-
-    const cooldown =
-      settings.cooldownMinutes * 60 * 1000;
-
-    const lastOptimizationAt =
-      settings.lastOptimizationAt ?? 0;
-
-    if (now - lastOptimizationAt < cooldown) {
-      console.log('RAMify: Optimization cooldown active.');
-      return;
-    }
-
-    let memoryPercentage = await getMemoryPercentage();
-
-    console.log(
-      `RAMify: RAM utilization ${memoryPercentage.toFixed(1)}%`
-    );
-
-    if (memoryPercentage < settings.memoryTrigger) {
-      return;
-    }
-
     let discardedCount = 0;
 
-    while (discardedCount < settings.maxTabsPerCycle) {
-      // Re-check mode before every discard.
-      const currentSettings = await getSettings();
+    while (true) {
+      const settings = await getSettings();
 
-      if (currentSettings.optimizationMode !== 'automatic') {
-        console.log('RAMify: Automatic mode disabled.');
+      // Never optimize in Manual mode.
+      if (settings.optimizationMode !== 'automatic') {
+        console.log('RAMify: Manual mode enabled. Skipping optimization.');
         break;
       }
 
-      memoryPercentage = await getMemoryPercentage();
+      // Get current system memory.
+      const memoryPercentage = await getMemoryPercentage();
 
-      if (memoryPercentage <= settings.memoryTarget) {
-        console.log('RAMify: Target memory utilization reached.');
-        break;
-      }
+      console.log(
+        `RAMify: RAM utilization ${memoryPercentage.toFixed(1)}%`
+      );
 
-      const tabs = await chrome.tabs.query({});
-      const currentTime = Date.now();
+      // Retrieve and select eligible tabs.
+      const tabs = await getAllTabs();
 
-      const minimumInactivity =
-        settings.minimumInactivity * 60 * 1000;
+      const candidates = selectOptimizationCandidates(
+        tabs,
+        settings.minimumInactivity,
+        settings.maxTabsPerCycle - discardedCount,
+        Date.now()
+      );
 
-      const candidates = tabs.filter((tab) => {
-        if (tab.id === undefined) return false;
-        if (tab.active) return false;
-        if (tab.pinned) return false;
-        if (tab.audible) return false;
-        if (tab.discarded) return false;
-
-        const lastAccessed = tab.lastAccessed ?? 0;
-
-        if (lastAccessed <= 0) return false;
-
-        return (
-          currentTime - lastAccessed >= minimumInactivity
-        );
+      // Evaluate whether optimization is currently safe.
+      const decision = evaluateOptimizationDecision({
+        settings,
+        memoryPercentage,
+        now: Date.now(),
+        eligibleCandidateCount: candidates.length,
       });
 
-      if (candidates.length === 0) {
-        console.log('RAMify: No eligible tabs found.');
+      if (!decision.shouldOptimize) {
+        console.log(
+          `RAMify: Optimization skipped. Reason: ${decision.reason}`
+        );
         break;
       }
-
-      // Least recently accessed tab first.
-      candidates.sort(
-        (a, b) =>
-          (a.lastAccessed ?? 0) -
-          (b.lastAccessed ?? 0)
-      );
 
       const selectedTab = candidates[0];
 
-      if (!selectedTab || selectedTab.id === undefined) {
+      if (!selectedTab) {
         break;
       }
 
       try {
-        const result = await chrome.tabs.discard(
-          selectedTab.id
+        // Re-check settings immediately before discarding.
+        const currentSettings = await getSettings();
+
+        if (currentSettings.optimizationMode !== 'automatic') {
+          console.log('RAMify: Automatic mode disabled.');
+          break;
+        }
+
+        // Re-fetch the tab to avoid relying on stale tab information.
+        const currentTab = await chrome.tabs.get(selectedTab.id);
+
+        const currentTime = Date.now();
+
+        if (
+          currentTab.active ||
+          currentTab.pinned ||
+          currentTab.audible ||
+          currentTab.discarded ||
+          !currentTab.lastAccessed ||
+          currentTab.lastAccessed > currentTime ||
+          currentTime - currentTab.lastAccessed <
+            currentSettings.minimumInactivity * 60 * 1000
+        ) {
+          console.log(
+            'RAMify: Selected tab is no longer eligible.'
+          );
+          break;
+        }
+
+        // Check memory again immediately before the action.
+        const latestMemoryPercentage =
+          await getMemoryPercentage();
+
+        const latestTabs = await getAllTabs();
+
+        const latestCandidates = selectOptimizationCandidates(
+          latestTabs,
+          currentSettings.minimumInactivity,
+          currentSettings.maxTabsPerCycle - discardedCount,
+          Date.now()
         );
+
+        const latestDecision = evaluateOptimizationDecision({
+          settings: currentSettings,
+          memoryPercentage: latestMemoryPercentage,
+          now: Date.now(),
+          eligibleCandidateCount: latestCandidates.length,
+        });
+
+        if (!latestDecision.shouldOptimize) {
+          console.log(
+            `RAMify: Final safety check blocked optimization. Reason: ${latestDecision.reason}`
+          );
+          break;
+        }
+
+        // Confirm the originally selected tab is still eligible.
+        const stillEligible = latestCandidates.some(
+          (tab) => tab.id === selectedTab.id
+        );
+
+        if (!stillEligible) {
+          console.log(
+            'RAMify: Selected tab is no longer an optimization candidate.'
+          );
+          break;
+        }
+
+        const result = await chrome.tabs.discard(selectedTab.id);
 
         if (!result) {
           console.log('RAMify: Chrome declined to discard tab.');
@@ -171,7 +189,9 @@ async function runAutomaticOptimization() {
           tabId: selectedTab.id,
           title: selectedTab.title || 'Untitled Tab',
           timestamp,
-          memoryBefore: Number(memoryPercentage.toFixed(1)),
+          memoryBefore: Number(
+            latestMemoryPercentage.toFixed(1)
+          ),
         };
 
         const previousLogs =
@@ -196,6 +216,11 @@ async function runAutomaticOptimization() {
         console.log(
           `RAMify: Discarded "${logEntry.title}".`
         );
+
+        // Stop after reaching the configured cycle limit.
+        if (discardedCount >= currentSettings.maxTabsPerCycle) {
+          break;
+        }
       } catch (error) {
         console.error('RAMify: Tab discard failed.', error);
         break;

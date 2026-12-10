@@ -16,6 +16,7 @@ export interface DiscardResult {
   message: string;
 }
 
+// Fetch all browser tabs and normalize their properties.
 export async function getAllTabs(): Promise<ManagedTab[]> {
   const tabs = await chrome.tabs.query({});
 
@@ -34,16 +35,21 @@ export async function getAllTabs(): Promise<ManagedTab[]> {
     }));
 }
 
+// Determine whether a tab is safe to consider for optimization.
 export function isTabEligible(tab: ManagedTab): boolean {
+  const now = Date.now();
+
   return (
     !tab.active &&
     !tab.pinned &&
     !tab.audible &&
     !tab.discarded &&
-    tab.lastAccessed > 0
+    tab.lastAccessed > 0 &&
+    tab.lastAccessed <= now
   );
 }
 
+// Discard a tab safely using the Chrome Tabs API.
 export async function discardTab(
   tabId: number
 ): Promise<DiscardResult> {
