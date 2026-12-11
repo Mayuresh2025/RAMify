@@ -20,6 +20,7 @@ interface OptimizationDecisionInput {
   memoryPercentage: number;
   now: number;
   eligibleCandidateCount: number;
+  skipCooldown?: boolean;
 }
 
 export function evaluateOptimizationDecision(
@@ -30,9 +31,9 @@ export function evaluateOptimizationDecision(
     memoryPercentage,
     now,
     eligibleCandidateCount,
+    skipCooldown = false,
   } = input;
 
-  // Never optimize in manual mode.
   if (settings.optimizationMode !== 'automatic') {
     return {
       shouldOptimize: false,
@@ -40,7 +41,6 @@ export function evaluateOptimizationDecision(
     };
   }
 
-  // Reject invalid memory readings and timestamps.
   if (
     !Number.isFinite(memoryPercentage) ||
     memoryPercentage < 0 ||
@@ -55,7 +55,6 @@ export function evaluateOptimizationDecision(
     };
   }
 
-  // Stop if the configured memory target has already been reached.
   if (memoryPercentage <= settings.memoryTarget) {
     return {
       shouldOptimize: false,
@@ -63,24 +62,23 @@ export function evaluateOptimizationDecision(
     };
   }
 
-  // Enforce the cooldown period.
-  const lastOptimizationAt =
-    settings.lastOptimizationAt ?? 0;
+  // Cooldown is checked once per optimization cycle.
+  // Subsequent tabs in the same cycle can bypass it.
+  if (!skipCooldown) {
+    const lastOptimizationAt = settings.lastOptimizationAt ?? 0;
+    const cooldownMs = settings.cooldownMinutes * 60 * 1000;
 
-  const cooldownMs =
-    settings.cooldownMinutes * 60 * 1000;
-
-  if (
-    now - lastOptimizationAt >= 0 &&
-    now - lastOptimizationAt < cooldownMs
-  ) {
-    return {
-      shouldOptimize: false,
-      reason: 'cooldown-active',
-    };
+    if (
+      now - lastOptimizationAt >= 0 &&
+      now - lastOptimizationAt < cooldownMs
+    ) {
+      return {
+        shouldOptimize: false,
+        reason: 'cooldown-active',
+      };
+    }
   }
 
-  // Only optimize when memory reaches the configured trigger.
   if (memoryPercentage < settings.memoryTrigger) {
     return {
       shouldOptimize: false,
@@ -88,7 +86,6 @@ export function evaluateOptimizationDecision(
     };
   }
 
-  // Do nothing if there are no safe candidates.
   if (eligibleCandidateCount === 0) {
     return {
       shouldOptimize: false,

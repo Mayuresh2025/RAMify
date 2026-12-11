@@ -28,6 +28,7 @@ function evaluate(
     memoryPercentage?: number;
     now?: number;
     eligibleCandidateCount?: number;
+    skipCooldown?: boolean;
   } = {}
 ) {
   return evaluateOptimizationDecision({
@@ -36,6 +37,7 @@ function evaluate(
     now: overrides.now ?? NOW,
     eligibleCandidateCount:
       overrides.eligibleCandidateCount ?? 2,
+    skipCooldown: overrides.skipCooldown,
   });
 }
 
@@ -78,13 +80,28 @@ describe('Optimization Decision Service', () => {
     expect(result.reason).toBe('cooldown-active');
   });
 
-  it('blocks optimization when memory target is reached', () => {
+  it('allows subsequent tabs within the same cycle to bypass cooldown', () => {
+    const result = evaluate({
+      settings: {
+        lastOptimizationAt: NOW - 1 * 60 * 1000,
+        cooldownMinutes: 5,
+      },
+      skipCooldown: true,
+    });
+
+    expect(result.shouldOptimize).toBe(true);
+    expect(result.reason).toBe('optimization-approved');
+  });
+
+  it('still blocks optimization when memory target is reached even when cooldown is skipped', () => {
     const result = evaluate({
       memoryPercentage: 70,
       settings: {
         memoryTrigger: 85,
         memoryTarget: 70,
+        lastOptimizationAt: NOW,
       },
+      skipCooldown: true,
     });
 
     expect(result.shouldOptimize).toBe(false);

@@ -27,8 +27,18 @@ const mockTabs = [
   },
   {
     id: 2,
-    title: 'Inactive Tab',
+    title: 'Inactive Tab One',
     url: 'https://example.org',
+    active: false,
+    pinned: false,
+    audible: false,
+    discarded: false,
+    lastAccessed: 0,
+  },
+  {
+    id: 3,
+    title: 'Inactive Tab Two',
+    url: 'https://example.net',
     active: false,
     pinned: false,
     audible: false,
@@ -41,8 +51,6 @@ const mockDiscard = vi.fn();
 const mockMemoryGetInfo = vi.fn();
 
 function setupChromeMocks() {
-  // WXT normally provides this function during the build.
-  // Our mock executes the background initialization callback.
   vi.stubGlobal(
     'defineBackground',
     (callback: () => void) => {
@@ -129,8 +137,7 @@ function setupChromeMocks() {
 }
 
 async function flushAsyncWork() {
-  // Allow the alarm handler and its awaited operations to progress.
-  for (let index = 0; index < 10; index++) {
+  for (let index = 0; index < 20; index++) {
     await Promise.resolve();
   }
 }
@@ -172,7 +179,12 @@ describe('RAMify Background Service Worker', () => {
     mockTabs[1]!.lastAccessed =
       Date.now() - 120 * 60 * 1000;
 
-    mockTabs[1]!.discarded = false;
+    mockTabs[2]!.lastAccessed =
+      Date.now() - 90 * 60 * 1000;
+
+    for (const tab of mockTabs) {
+      tab.discarded = false;
+    }
 
     mockDiscard.mockImplementation(async (tabId: number) => {
       const tab = mockTabs.find((item) => item.id === tabId);
@@ -192,8 +204,6 @@ describe('RAMify Background Service Worker', () => {
 
     setupChromeMocks();
 
-    // Importing the module invokes the mocked defineBackground callback.
-    // Do not call background.default() a second time.
     await import('../entrypoints/background');
   });
 
@@ -263,5 +273,23 @@ describe('RAMify Background Service Worker', () => {
     await vi.waitFor(() => {
       expect(mockDiscard).toHaveBeenCalledTimes(1);
     });
+  });
+
+  it('discards two eligible tabs in one cycle despite the cooldown', async () => {
+    mockStorage.optimizationMode = 'automatic';
+    mockStorage.maxTabsPerCycle = 2;
+
+    await triggerOptimization();
+
+    await vi.waitFor(() => {
+      expect(mockDiscard).toHaveBeenCalledTimes(2);
+    });
+
+    expect(mockDiscard).toHaveBeenNthCalledWith(1, 2);
+    expect(mockDiscard).toHaveBeenNthCalledWith(2, 3);
+
+    expect(mockTabs[0]!.discarded).toBe(false);
+    expect(mockTabs[1]!.discarded).toBe(true);
+    expect(mockTabs[2]!.discarded).toBe(true);
   });
 });

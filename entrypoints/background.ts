@@ -15,6 +15,38 @@ const OPTIMIZATION_ALARM = 'ramify-memory-check';
 
 let optimizationRunning = false;
 
+interface OptimizationLogEntry {
+  timestamp: number;
+  memoryBefore: number;
+}
+
+function sanitizeOptimizationLog(
+  entry: unknown
+): OptimizationLogEntry | null {
+  if (typeof entry !== 'object' || entry === null) {
+    return null;
+  }
+
+  const record = entry as Record<string, unknown>;
+
+  if (
+    typeof record.timestamp !== 'number' ||
+    !Number.isFinite(record.timestamp) ||
+    record.timestamp < 0 ||
+    typeof record.memoryBefore !== 'number' ||
+    !Number.isFinite(record.memoryBefore) ||
+    record.memoryBefore < 0 ||
+    record.memoryBefore > 100
+  ) {
+    return null;
+  }
+
+  return {
+    timestamp: record.timestamp,
+    memoryBefore: record.memoryBefore,
+  };
+}
+
 async function getSettings(): Promise<OptimizationSettings> {
   const stored = await chrome.storage.local.get([
     'optimizationMode',
@@ -86,12 +118,15 @@ async function runAutomaticOptimization() {
         Date.now()
       );
 
-      // Evaluate whether optimization is currently safe.
+      // Check cooldown before starting the cycle.
+      // After one successful discard, cooldown is not reapplied
+      // to other tabs in this same cycle.
       const decision = evaluateOptimizationDecision({
         settings,
         memoryPercentage,
         now: Date.now(),
         eligibleCandidateCount: candidates.length,
+        skipCooldown: discardedCount > 0,
       });
 
       if (!decision.shouldOptimize) {
@@ -155,6 +190,7 @@ async function runAutomaticOptimization() {
           memoryPercentage: latestMemoryPercentage,
           now: Date.now(),
           eligibleCandidateCount: latestCandidates.length,
+          skipCooldown: discardedCount > 0,
         });
 
         if (!latestDecision.shouldOptimize) {
@@ -185,9 +221,8 @@ async function runAutomaticOptimization() {
 
         const timestamp = Date.now();
 
-        const logEntry = {
-          tabId: selectedTab.id,
-          title: selectedTab.title || 'Untitled Tab',
+        // Store only non-identifying optimization information.
+        const logEntry: OptimizationLogEntry = {
           timestamp,
           memoryBefore: Number(
             latestMemoryPercentage.toFixed(1)
@@ -197,25 +232,30 @@ async function runAutomaticOptimization() {
         const previousLogs =
           await chrome.storage.local.get('optimizationHistory');
 
-        const history = Array.isArray(
+        const existingHistory = Array.isArray(
           previousLogs.optimizationHistory
         )
           ? previousLogs.optimizationHistory
           : [];
 
-        history.unshift(logEntry);
+        // Remove tab IDs and titles from older stored records.
+        const sanitizedHistory = existingHistory
+          .map(sanitizeOptimizationLog)
+          .filter(
+            (entry): entry is OptimizationLogEntry => entry !== null
+          );
+
+        sanitizedHistory.unshift(logEntry);
 
         await chrome.storage.local.set({
           lastOptimizationAt: timestamp,
-          optimizationHistory: history.slice(0, 50),
+          optimizationHistory: sanitizedHistory.slice(0, 50),
           lastOptimization: logEntry,
         });
 
         discardedCount++;
 
-        console.log(
-          `RAMify: Discarded "${logEntry.title}".`
-        );
+        console.log('RAMify: Tab discarded successfully.');
 
         // Stop after reaching the configured cycle limit.
         if (discardedCount >= currentSettings.maxTabsPerCycle) {

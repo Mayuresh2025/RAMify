@@ -16,5 +16,9 @@ export default defineConfig({
       'tabs',
       'alarms',
     ],
+
+    action: {
+      default_title: 'RAMify',
+    },
   },
 });
